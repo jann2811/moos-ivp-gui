@@ -1,0 +1,99 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+MOOS-IvP: C++ autonomy middleware for (mostly marine) robots. **MOOS** is the publish/subscribe middleware (`MOOS/`, vendored from Oxford). **IvP** is the behavior-based helm and the apps around it (`ivp/`). Licensing is mixed GPLv3/LGPLv3. Contributions need a signed CLA (see `CONTRIBUTING.md`).
+
+## Build
+
+You must build MOOS before IvP, because IvP finds MOOS and MOOSGeodesy in `build/MOOS/`. Run every build script from the repo root:
+
+```bash
+./build.sh                 # full build: build-moos.sh -mx && build-ivp.sh -mx
+./build.sh --minrobot      # robot-only build, no GUI apps (MOOSToolsUI and IvP GUI libs/apps skipped)
+./build.sh --clean         # rm -rf build/* bin/* lib/* include/*
+./build-moos.sh            # MOOSCore -> MOOSEssentials -> MOOSToolsUI -> MOOSGeodesy
+./build-ivp.sh             # IvP only (re-run this after editing ivp/src)
+./build-ivp.sh --nogui     # skip FLTK/OpenGL libs and apps
+./build-ivp.sh -j1         # serial build, easier to read compile errors
+./build-check.sh           # verify that every expected lib/app was produced (CI runs this)
+```
+
+- Output: binaries go to `bin/`, libraries to `lib/`, and headers to `include/ivp/`. Intermediate files go to `build/MOOS/*` and `build/ivp`. Put `bin/` on `PATH`, because `pAntler` and the mission scripts find apps through it.
+- Default compiler flags: `-Wall -Wextra -pedantic -fPIC -Os`. The code is C++11 (`-std=c++11`), so don't use newer language features.
+- MOOSGeodesy proj options: `--with-proj=on|off` and `--fetch-proj=auto|on|off`. With proj on, it uses a system PROJ, or fetches and patches PROJ 5.2.0 when none is found. With proj off, it uses a native UTM implementation.
+- Extra CMake flags can be passed through the `IVP_CMAKE_FLAGS` environment variable (`UTX_CMAKE_FLAGS` for the unit tests).
+- GUI dependencies are FLTK 1.3/1.4, OpenGL, libtiff, Xft and Xinerama. The apt and brew package lists are in `.github/workflows/build.yml`.
+
+## Tests
+
+Most tests are `.utf` case files run through the `utest` driver; the exception is a CTest test for MOOSGeodesy. CI runs these on Ubuntu 24.04 and macOS (Intel and arm64):
+
+```bash
+./build-utests.sh                                  # builds ivp/src_unit_tests into bin/ (needs lib/ from build-ivp.sh)
+cd ivp/src_unit_tests && ./alltest.sh              # runs every <dir>/cases.utf (needs bin/ on PATH)
+cd ivp/src_unit_tests/testAngleDiff && utest cases.utf -v   # run a single test
+testSegRayCPA rx=5 ry=4 ra=90 x1=30 y1=34 x2=90 y2=34       # call a tester directly
+```
+
+- Each `testFoo/` directory holds a small `main.cpp` wrapper around one `lib_geometry`/`lib_mbutil` function, plus a `cases.utf` file. In that file, a `cmd=testFoo` line names the binary, and each test line has the form `args # expected_output`.
+- To add a test, create the directory and add it to the `APPS` list in `ivp/src_unit_tests/CMakeLists.txt`. A `.skip_test` file in a test directory turns its failures into non-fatal ones.
+- MOOSGeodesy has a CTest test, `MOOS/MOOSGeodesy/tests/NativeUTMTest.cpp`. It is built only when proj is off: run `./build-moos.sh --with-proj=off`, then `ctest --test-dir build/MOOS/MOOSGeodesy`.
+
+## Visual regression tests (pMarineViewer)
+
+This project reworks the pMarineViewer GUI. Golden-screenshot tests live in `tests/visual/`. Prerequisites: `xvfb` and `xdotool` (apt), and a build in `bin/`. On this machine, always run `moosivp GUI` (a `~/.bashrc` function) before any MOOS command; `run.sh` does that itself.
+
+```bash
+tests/visual/run.sh                  # capture into actual/, compare with golden/ (exit 1 on regression)
+tests/visual/run.sh --update-golden  # accept the current look (review golden/*.png before committing)
+tests/visual/run.sh --measure 5      # 5 runs, all pairs compared -> per-image min/mean/max diff
+tests/visual/run.sh --compare-only --tolerance 2   # extra args go to compare.py
+```
+
+- **Python:** runs from `<repo>/.venv`, which `run.sh` creates and fills with Pillow. Never use the `python3` on PATH.
+- **Results:** `diff/<name>.png` (golden | actual | highlight with changed pixels in magenta and masks hatched) and `diff/report.json`.
+- **How it works:** `capture.py` copies `ivp/missions/s1_alpha` into `tests/visual/.work/mission`, applying the per-app `overrides` from `config.json`. Each override replaces every existing line of that param in the block. The copy uses port 9100 and drops pLogger. `capture.py` then:
+  1. runs the mission on a private Xvfb display;
+  2. selects `alpha`/`pMarinePIDV22` in the appcast panes;
+  3. clicks DEPLOY with xdotool and checks via `uQueryDB` that it took effect;
+  4. freezes the simulator (`USM_SIM_PAUSED`) and teleports the vehicle to each scenario pose (`USM_RESET`, wrapped in `PNR_PAUSE`) before grabbing a frame that is stable outside the masks.
+- **Reproducibility is 0 px.** Only four tiny masks are needed: the Time field, both AC columns, and the PID appcast `Frequency:` value.
+  - pNodeReporter needs `crossfill_policy = local`. Otherwise the paused simulator publishes the reset X/Y together with stale LAT/LON, and the viewer draws the vehicle at the old position.
+- **When the GUI rework moves things:** update `clicks` (DEPLOY, appcast rows) and `masks` in `tests/visual/config.json`. Window-relative coordinates assume a 1000×750 window (`gui_size = small`). A wrong DEPLOY coordinate fails loudly.
+- **pMarineViewer config precedence:** the **last** occurrence of a repeated param wins. `GetConfiguration` returns the lines reversed, and `handleStartUp` iterates in reverse again.
+
+## Architecture
+
+### MOOS layer (`MOOS/`)
+- `MOOSCore` contains the `MOOSDB` server and the `CMOOSApp` base class. Each process connects to one MOOSDB per "community" (one vehicle or the shoreside), and processes communicate only by posting and subscribing to named variables.
+- `MOOSEssentials` holds `pAntler` (the process launcher), `pLogger`, `pShare` (inter-community bridging) and similar tools. `MOOSToolsUI` holds the FLTK GUI tools. `MOOSGeodesy` handles lat/lon <-> local x/y conversion through UTM.
+
+### IvP layer (`ivp/src/`)
+- **Registration**: every lib and app must be listed in a category in `ivp/src/CMakeLists.txt`. The categories are `IVP_NON_GUI_LIBS`, `IVP_GUI_LIBS`, `ROBOT_APPS`, `IVP_NON_GUI_APPS` and `IVP_GUI_APPS`, and the category decides whether `--minrobot`/`--nogui` builds include it. Also add new libs and apps to the expected lists in `build-check.sh`, or CI will report them as missing.
+- **Naming**: the directory prefix gives the kind of component.
+  - `lib_*`: static libraries, linked by their short name, e.g. `mbutil` or `geometry`.
+  - `p*`: MOOS processes.
+  - `u*` and `uFld*`: utilities and multi-vehicle "field" simulation tools.
+  - `i*`: hardware interfaces.
+  - `app_*`: offline command-line tools (e.g. `alog*` for log files, `nsplug` for mission templating, `zaic_*` for viewers).
+  - `dep_*`: deprecated apps.
+- **Flat header namespace**: CMake copies every `lib_*/*.h` into one directory, `include/ivp/`, and every lib directory is on the include path. Header file names must therefore be unique across all libs.
+- **App pattern**: most apps subclass `AppCastingMOOSApp` (from `lib_apputil`), which provides `OnNewMail`/`Iterate`/`OnStartUp` and `buildReport()` for appcast status output. Each app has `main.cpp`, `<Name>.cpp/h` and `<Name>_Info.cpp` (help and usage text). Scaffolding generators exist in `scripts/GenMOOSApp_AppCasting` and `app_gen_moos_app`.
+- **Helm (`pHelmIvP`)**: the helm reads a `.bhv` file and runs the active behaviors each iteration. Each behavior produces an objective function over the decision domain (course, speed, depth). The IvP solver combines these functions into one action.
+  - `lib_ivpcore`, `lib_ivpbuild` and `lib_ivpsolve`: function representation (`IvPFunction`, `IvPDomain`, `IvPBox`), function building (ZAIC/reflectors), and the solver.
+  - `lib_behaviors`: the `IvPBehavior` base class.
+  - `lib_behaviors-marine` and `lib_behaviors-colregs`: the concrete `BHV_*` behaviors.
+  - `lib_helmivp`: behavior sets, modes, and the behavior factories.
+- **Adding a behavior**: a built-in behavior must be registered by name in `lib_helmivp/BFactoryStatic.cpp`. External behaviors are loaded at runtime as shared libraries (`libBHV_*.so`/`.dylib`) from the directories given by `IVP_BEHAVIOR_DIRS` or the helm config, through `BFactoryDynamic`.
+
+### Missions (`ivp/missions/`, `ivp/missions-minicourse/`)
+- A mission consists of `.moos` files (process configuration and the `pAntler` launch list), `.bhv` files (helm behaviors), and a `launch.sh`. Many missions use `nsplug` templates and macros, and larger missions split into vehicle and shoreside launch scripts.
+- To run one: `cd ivp/missions/s1_alpha && ./launch.sh 10` (time warp 10). Clean up with `./clean.sh`.
+
+## Repo conventions
+- Recent work has been hardening parsers and message handlers against untrusted input by bounding sizes and counts and validating lengths. Keep that style when touching code that parses messages or files.
+- `docker/moos-ivp/` (minrobot) and `docker/moos-ivp-gui/` contain the Dockerfiles that `.github/workflows/docker.yaml` publishes.
+- The platform READMEs (`README-GNULINUX.txt`, `README-OS-X.txt`, `README-WINDOWS.txt`) are partly outdated. Treat the CI workflow as the source of truth for dependencies.
